@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ainaive-cloud-offload-lite"
+version = "1.0.0"
+description = "Zero-dependency SSRF-hardened Zero-RAM Web-to-Markdown fetcher, Air-Gapped Cloud Sandbox executor, and Multi-Cloud Compute Arbitrage router for autonomous AI agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+ainaive-offload = "ainaive_offload.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
