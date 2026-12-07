@@ -49,9 +49,11 @@ ALLOWED_PROFILES = {
 FOUNDRY_ONLY_RUNTIMES = frozenset({"rust", "z3", "lean4"})
 
 _SECRET_RE = re.compile(
-    r"(sk2_[A-Za-z0-9_\-]{8,}|gh[pou]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|"
-    r"dtn_[A-Za-z0-9_\-]{12,}|e2b_[A-Za-z0-9_\-]{12,}|jina_[A-Za-z0-9_\-]{12,}|"
-    r"fc-[A-Za-z0-9_\-]{12,}|AIza[A-Za-z0-9_\-]{20,})"
+    r"(sk2_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
+    r"github_pat_[A-Za-z0-9_]{16,}|dtn_[A-Za-z0-9_\-]{12,}|e2b_[A-Za-z0-9_\-]{12,}|"
+    r"jina_[A-Za-z0-9_\-]{12,}|fc-[A-Za-z0-9_\-]{12,}|AIza[A-Za-z0-9_\-]{20,}|"
+    r"AKIA[0-9A-Z]{16}|(?i:Bearer\s+[A-Za-z0-9_\-\.]{16,})|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)"
 )
 
 
@@ -183,6 +185,8 @@ def _daytona_http(api_key: str, method: str, path: str, payload: Optional[Mappin
     except urllib.error.HTTPError as e:
         raw = e.read(65_536).decode("utf-8", errors="replace")
         return {"ok": False, "status": e.code, "error": redact_secrets(raw[:600], (api_key,))}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"ok": False, "status": 0, "error": redact_secrets(str(e)[:600], (api_key,))}
 
 
 def _default_spawn(api_key: str, snapshot: str) -> Dict[str, Any]:
@@ -217,15 +221,28 @@ def _default_spawn(api_key: str, snapshot: str) -> Dict[str, Any]:
     }
 
 
-def _default_exec(api_key: str, sandbox_id: str, script: str, timeout_sec: int) -> Dict[str, Any]:
+def _default_exec(
+    api_key: str,
+    sandbox_id: str,
+    script: str,
+    timeout_sec: int,
+    *,
+    poll_attempts: int = 10,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    if isinstance(poll_attempts, bool) or not isinstance(poll_attempts, int):
+        raise ValueError("poll_attempts must be an integer")
+    polls = max(1, min(int(poll_attempts), 30))
+    do_sleep = sleep_fn or time.sleep
     t0 = time.monotonic()
     # Wait briefly if sandbox is still starting
-    for _ in range(10):
+    for i in range(polls):
         st_r = _daytona_http(api_key, "GET", f"/api/sandbox/{sandbox_id}", timeout=15)
         st = str((st_r.get("data") or {}).get("state") or "").lower()
         if st == "started":
             break
-        time.sleep(1.0)
+        if i + 1 < polls:
+            do_sleep(1.0)
 
     ssh_r = _daytona_http(api_key, "POST", f"/api/sandbox/{sandbox_id}/ssh-access?expiresInMinutes=5", payload={}, timeout=20)
     if not ssh_r.get("ok"):
@@ -251,7 +268,20 @@ def _default_exec(api_key: str, sandbox_id: str, script: str, timeout_sec: int) 
         raise RuntimeError("Daytona ssh-access returned neither token nor sshCommand")
 
     ssh_args.append("bash -s")
-    proc = subprocess.run(ssh_args, input=script, capture_output=True, text=True, timeout=timeout_sec + 15)
+    try:
+        proc = subprocess.run(ssh_args, input=script, capture_output=True, text=True, timeout=timeout_sec + 15)
+    except subprocess.TimeoutExpired as exc:
+        raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out = redact_secrets(raw_out[:MAX_STDOUT_CHARS], (api_key, tok))
+        err = redact_secrets(raw_err[:MAX_STDERR_CHARS], (api_key, tok))
+        return {
+            "exit_code": 124,
+            "stdout": out,
+            "stderr": err or "Execution timed out",
+            "exec_ms": int((time.monotonic() - t0) * 1000),
+            "timed_out": True,
+        }
     return {
         "exit_code": int(proc.returncode),
         "stdout": redact_secrets((proc.stdout or "")[:MAX_STDOUT_CHARS], (api_key, tok)),
@@ -260,13 +290,24 @@ def _default_exec(api_key: str, sandbox_id: str, script: str, timeout_sec: int) 
     }
 
 
-def _default_delete(api_key: str, sandbox_id: str) -> Dict[str, Any]:
+def _default_delete(
+    api_key: str,
+    sandbox_id: str,
+    *,
+    max_attempts: int = 2,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+        raise ValueError("max_attempts must be an integer")
+    attempts = max(1, min(int(max_attempts), 5))
+    do_sleep = sleep_fn or time.sleep
     t0 = time.monotonic()
-    for _ in range(2):
+    for i in range(attempts):
         res = _daytona_http(api_key, "DELETE", f"/api/sandbox/{sandbox_id}", timeout=20)
         if res.get("ok") or res.get("status") == 404:
             return {"destroyed": True, "destroy_ms": int((time.monotonic() - t0) * 1000)}
-        time.sleep(0.5)
+        if i + 1 < attempts:
+            do_sleep(0.5)
     return {"destroyed": False, "destroy_ms": int((time.monotonic() - t0) * 1000)}
 
 
@@ -305,8 +346,8 @@ def execute_airgapped_sandbox(
     finally:
         destroy_info = do_delete(sid)
 
-    stdout = redact_secrets(str(exec_res.get("stdout") or "")[:MAX_STDOUT_CHARS])
-    stderr = redact_secrets(str(exec_res.get("stderr") or "")[:MAX_STDERR_CHARS])
+    stdout = redact_secrets(str(exec_res.get("stdout") or "")[:MAX_STDOUT_CHARS], (api_key,))
+    stderr = redact_secrets(str(exec_res.get("stderr") or "")[:MAX_STDERR_CHARS], (api_key,))
     exit_code = int(exec_res.get("exit_code", -1))
     out_sha = hashlib.sha256((stdout + "\n---\n" + stderr).encode("utf-8")).hexdigest()
 
