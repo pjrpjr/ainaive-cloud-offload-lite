@@ -6,6 +6,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 import re
 import socket
 import time
@@ -13,7 +14,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .airgap_sandbox import redact_secrets
 
 try:
     from part202_radar.radar import request_freetsa_timestamp
@@ -30,7 +33,14 @@ _ALLOWED_PORTS = frozenset({None, 80, 443})
 _USER_AGENT = "CausalBazaar-ZeroRAMWebFetch/1.0 (+https://github.com/pjrpjr/ainaive-cloud-offload-lite)"
 _MAX_RAW_BYTES = 1_500_000
 _MAX_REDIRECTS = 4
+_MIN_OUTPUT_CHARS = 500
 _MAX_OUTPUT_CHARS = 32_000
+_MIN_TIMEOUT_SEC = 3
+_MAX_TIMEOUT_SEC = 25
+_MAX_RETRIES = 3
+_MAX_RETRY_BACKOFF_SEC = 5.0
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_FALLBACK_HTTP_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
 
 
 def validate_public_url(
@@ -83,7 +93,19 @@ def validate_public_url(
         sockaddr = info[4] if len(info) >= 5 else info
         ip_str = str(sockaddr[0]).split("%", 1)[0]
         ip_obj = ipaddress.ip_address(ip_str)
-        if not ip_obj.is_global or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+        check_ip = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else ip_obj
+        )
+        if (
+            not check_ip.is_global
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_link_local
+        ):
             raise ValueError(f"Non-public resolved IP blocked for SSRF protection: {ip_str}")
         if ip_str not in global_ips:
             global_ips.append(ip_str)
@@ -303,17 +325,105 @@ def fetch_zero_ram_markdown(
     timeout: int = 12,
     dns_resolver: Optional[Callable[[str, int], List[Any]]] = None,
     fetcher: Optional[Callable[[str, int], Dict[str, Any]]] = None,
+    fallback_fetchers: Optional[Sequence[Callable[[str, int], Dict[str, Any]]]] = None,
+    max_retries: int = 0,
+    retry_backoff_sec: float = 0.0,
+    sleep_fn: Optional[Callable[[float], None]] = None,
     tsa_requester: Optional[Callable[[str], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Fetch any public URL as clean Markdown with 0 browser RAM and optional RFC 3161 TSA seal."""
-    bounded_chars = max(500, min(int(max_chars), _MAX_OUTPUT_CHARS))
-    bounded_timeout = max(3, min(int(timeout), 25))
+    if isinstance(max_chars, bool):
+        raise ValueError("max_chars must be an integer")
+    if isinstance(timeout, bool):
+        raise ValueError("timeout must be an integer")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError("max_retries must be a non-negative integer")
+    if (
+        isinstance(retry_backoff_sec, bool)
+        or not isinstance(retry_backoff_sec, (int, float))
+        or not math.isfinite(float(retry_backoff_sec))
+        or float(retry_backoff_sec) < 0.0
+    ):
+        raise ValueError("retry_backoff_sec must be a finite number >= 0")
+
+    bounded_chars = max(_MIN_OUTPUT_CHARS, min(int(max_chars), _MAX_OUTPUT_CHARS))
+    bounded_timeout = max(_MIN_TIMEOUT_SEC, min(int(timeout), _MAX_TIMEOUT_SEC))
+    bounded_retries = min(max_retries, _MAX_RETRIES)
+    bounded_backoff = min(float(retry_backoff_sec), _MAX_RETRY_BACKOFF_SEC)
+    do_sleep = sleep_fn or time.sleep
+
     norm_url, host, ips = validate_public_url(url, dns_resolver=dns_resolver)
 
-    if fetcher is not None:
-        fetched = fetcher(norm_url, bounded_timeout)
-    else:
-        fetched = _safe_http_fetch(norm_url, timeout=bounded_timeout, dns_resolver=dns_resolver)
+    primary_backend = fetcher or (lambda u, t: _safe_http_fetch(u, timeout=t, dns_resolver=dns_resolver))
+    backends: List[Callable[[str, int], Dict[str, Any]]] = [primary_backend]
+    if fallback_fetchers:
+        backends.extend(fallback_fetchers)
+
+    attempts: List[Dict[str, Any]] = []
+    fetched: Optional[Dict[str, Any]] = None
+    used_backend_index = 0
+    last_response: Optional[Dict[str, Any]] = None
+    last_backend_idx = 0
+    last_exc: Optional[BaseException] = None
+
+    for backend_idx, backend_fn in enumerate(backends):
+        for attempt in range(bounded_retries + 1):
+            try:
+                candidate = backend_fn(norm_url, bounded_timeout)
+            except (TimeoutError, urllib.error.URLError, OSError, RuntimeError) as exc:
+                attempts.append(
+                    {
+                        "backend_index": backend_idx,
+                        "attempt": attempt,
+                        "status": 0,
+                        "error": redact_secrets(str(exc)[:300]),
+                    }
+                )
+                last_exc = exc
+                if attempt < bounded_retries:
+                    if bounded_backoff > 0.0:
+                        do_sleep(min(bounded_backoff * (2 ** attempt), _MAX_RETRY_BACKOFF_SEC))
+                    continue
+                break
+
+            raw_final_url = candidate.get("final_url")
+            if raw_final_url and str(raw_final_url) != norm_url:
+                validate_public_url(str(raw_final_url), dns_resolver=dns_resolver)
+
+            status = int(candidate.get("status") or 0)
+            attempts.append(
+                {
+                    "backend_index": backend_idx,
+                    "attempt": attempt,
+                    "status": status,
+                    "error": "",
+                }
+            )
+            last_response = candidate
+            last_backend_idx = backend_idx
+
+            if status in _RETRYABLE_HTTP_STATUSES and attempt < bounded_retries:
+                if bounded_backoff > 0.0:
+                    do_sleep(min(bounded_backoff * (2 ** attempt), _MAX_RETRY_BACKOFF_SEC))
+                continue
+            if (status <= 0 or status in _FALLBACK_HTTP_STATUSES) and (backend_idx + 1 < len(backends)):
+                break
+
+            fetched = candidate
+            used_backend_index = backend_idx
+            break
+
+        if fetched is not None:
+            break
+
+    if fetched is None:
+        if last_response is not None:
+            fetched = last_response
+            used_backend_index = last_backend_idx
+        elif last_exc is not None:
+            raise last_exc
+        else:
+            raise RuntimeError("No fetch backend executed")
 
     raw_bytes = fetched.get("raw_bytes") or b""
     if isinstance(raw_bytes, str):
@@ -363,6 +473,9 @@ def fetch_zero_ram_markdown(
         "host": host,
         "resolved_ips": fetched.get("resolved_ips") or ips,
         "redirects": int(fetched.get("redirects") or 0),
+        "fallback_used": used_backend_index > 0,
+        "backend_index": used_backend_index,
+        "attempts": attempts,
         "content_type": content_type,
         "format": format_kind,
         "title": extracted["title"],

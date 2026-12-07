@@ -1,0 +1,24 @@
+{
+  "mission_id": "MAINLINE-M07-AINAIVE-OFFLOAD-LITE",
+  "repo_url": "https://github.com/pjrpjr/ainaive-cloud-offload-lite.git",
+  "updated_utc": "2026-12-07T06:30:00Z",
+  "model": "gemini-pro-orchestrator-neon",
+  "tests_passed": 37,
+  "tests_total": 37,
+  "external_receipts_sha256": "07ae0ad3254ea6ebe47f0b4e136c85c153dde913e02bb7e97f13646d5faeb134",
+  "measured_metrics": {
+    "unittest_suite_duration_ms": 1793.9,
+    "unittest_internal_elapsed_s": 1.553,
+    "tests_failed": 0,
+    "tests_errored": 0,
+    "tests_skipped": 0,
+    "external_dependencies_count": 0,
+    "cli_version": "ainaive-offload 1.0.0",
+    "cli_arbitrage_tiers_count": 8,
+    "cli_route_airgap_selected_tier": "daytona_airgap_us",
+    "cli_route_airgap_estimated_cost_usd": 0.0,
+    "cli_route_airgap_aws_equiv_usd": 0.096
+  },
+  "verdict": "PASS_VERIFIED",
+  "next_wave_action": "Merge cloud branch into main after CI matrix (3.11/3.12) green; optionally wire live US-direct fallback URL fetcher adapters in Wave+1."
+}
